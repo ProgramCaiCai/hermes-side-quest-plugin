@@ -1,0 +1,7 @@
+name: side-quest
+version: 1.0.0
+description: "Adds /side for gateway sessions: clone the current conversation into a child session and run a background prompt there."
+author: "ProgramCaiCai"
+kind: standalone
+commands:
+  - side
