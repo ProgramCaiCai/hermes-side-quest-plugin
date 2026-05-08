@@ -6,6 +6,10 @@ Adds `/side <prompt>` for Hermes gateway sessions.
 there in the background, keeps the user on the parent session, and mirrors the
 final child result back into the parent transcript.
 
+Final text results are also written to `~/.hermes/side-quest-outbox/<delivery>.json`
+before chat delivery. Successful sends mark the outbox record `delivered`; retryable
+send failures keep it `pending` and schedule deferred retries.
+
 ## Install
 
 Copy or symlink this directory into the active Hermes profile:

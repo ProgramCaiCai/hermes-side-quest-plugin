@@ -14,6 +14,10 @@ mirrors the final child response back into the parent transcript.
 - Run the child prompt as a background task.
 - Deliver the child task result back to the original chat and persist it in the
   parent transcript.
+- Persist every final text delivery to a small outbox before sending. If the
+  chat send fails after adapter retries, the outbox entry stays `pending` and a
+  deferred retry task keeps trying later, so a completed side result is not lost
+  just because Telegram/Weixin had a transient network error.
 - Intercept `/side` even when the active session is busy with another agent
   run.
 

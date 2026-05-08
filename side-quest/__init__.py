@@ -8,16 +8,21 @@ MessageEvent, session store, and running-agent snapshot.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
 _RUNNER_BY_SESSION_KEY: dict[str, Any] = {}
+_DRAINING_DELIVERY_IDS: set[str] = set()
 _MAX_REMEMBERED_EVENTS = 64
+_OUTBOX_DIRNAME = "side-quest-outbox"
+_RETRY_DELAYS_SECONDS = (30, 120, 300, 900)
 
 
 def register(ctx) -> None:
@@ -92,7 +97,10 @@ def _install_gateway_patch() -> None:
 
 
 def _remember_gateway_event(event=None, gateway=None, **_kwargs) -> None:
-    if event is None or gateway is None or _event_command(event) != "side":
+    if event is None or gateway is None:
+        return None
+    _schedule_pending_outbox_drain(gateway, event.source)
+    if _event_command(event) != "side":
         return None
     try:
         session_key = gateway._session_key_for_source(event.source)
@@ -246,6 +254,223 @@ def _persist_spawn_result_to_parent(self, parent_session_id: str | None, content
         )
 
 
+def _hermes_home() -> Path:
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home())
+    except Exception:
+        return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
+
+
+def _outbox_dir() -> Path:
+    path = _hermes_home() / _OUTBOX_DIRNAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _safe_delivery_id(value: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in value)[:120]
+
+
+def _delivery_record_path(delivery_id: str) -> Path:
+    return _outbox_dir() / f"{_safe_delivery_id(delivery_id)}.json"
+
+
+def _read_delivery_record(delivery_id: str) -> dict[str, Any]:
+    path = _delivery_record_path(delivery_id)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        logger.warning("side-quest: failed to read delivery outbox %s: %s", path, exc)
+        return {}
+
+
+def _write_delivery_record(delivery_id: str, record: dict[str, Any]) -> Path:
+    path = _delivery_record_path(delivery_id)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def _source_platform_value(source) -> str:
+    platform = getattr(source, "platform", None)
+    return getattr(platform, "value", None) or str(platform or "")
+
+
+def _upsert_delivery_record(
+    *,
+    delivery_id: str,
+    source,
+    content: str,
+    metadata: dict | None,
+    parent_session_id: str | None,
+    task_id: str | None,
+    child_session_id: str | None,
+    state: str,
+    error: str | None = None,
+    message_id: str | None = None,
+    retryable: bool | None = None,
+) -> Path:
+    now = datetime.now().isoformat()
+    record = _read_delivery_record(delivery_id)
+    attempts = int(record.get("attempts") or 0)
+    if state in {"pending", "failed"} and error:
+        attempts += 1
+    record.update(
+        {
+            "id": delivery_id,
+            "state": state,
+            "task_id": task_id,
+            "child_session_id": child_session_id,
+            "parent_session_id": parent_session_id,
+            "platform": _source_platform_value(source),
+            "chat_id": getattr(source, "chat_id", None),
+            "thread_id": getattr(source, "thread_id", None),
+            "content": content,
+            "metadata": metadata,
+            "updated_at": now,
+            "attempts": attempts,
+            "last_error": error,
+            "retryable": retryable,
+        }
+    )
+    record.setdefault("created_at", now)
+    if message_id:
+        record["message_id"] = message_id
+    if state == "delivered":
+        record["delivered_at"] = now
+    return _write_delivery_record(delivery_id, record)
+
+
+def _is_retryable_send_failure(adapter, result, error_detail: str) -> bool:
+    if bool(getattr(result, "retryable", False)):
+        return True
+    is_retryable = getattr(adapter, "_is_retryable_error", None)
+    if callable(is_retryable):
+        try:
+            return bool(is_retryable(error_detail))
+        except Exception:
+            return False
+    lowered = error_detail.lower()
+    return any(
+        token in lowered
+        for token in (
+            "connecterror",
+            "connectionerror",
+            "connectionreset",
+            "connecttimeout",
+            "network",
+            "broken pipe",
+            "eoferror",
+        )
+    )
+
+
+def _schedule_delivery_retry(self, adapter, source, delivery_id: str) -> None:
+    task = asyncio.create_task(_retry_delivery_from_outbox(self, adapter, source, delivery_id))
+    background_tasks = getattr(self, "_background_tasks", None)
+    if isinstance(background_tasks, set):
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+
+
+def _schedule_pending_outbox_drain(gateway, source) -> None:
+    adapter = getattr(gateway, "adapters", {}).get(getattr(source, "platform", None))
+    if adapter is None:
+        return
+    platform = _source_platform_value(source)
+    chat_id = getattr(source, "chat_id", None)
+    thread_id = getattr(source, "thread_id", None)
+    try:
+        paths = list(_outbox_dir().glob("*.json"))
+    except Exception:
+        return
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        delivery_id = record.get("id")
+        if not delivery_id or delivery_id in _DRAINING_DELIVERY_IDS:
+            continue
+        if record.get("state") != "pending" or not record.get("retryable", True):
+            continue
+        if record.get("platform") != platform or record.get("chat_id") != chat_id:
+            continue
+        if record.get("thread_id") and record.get("thread_id") != thread_id:
+            continue
+        _DRAINING_DELIVERY_IDS.add(delivery_id)
+        task = asyncio.create_task(
+            _retry_delivery_from_outbox(gateway, adapter, source, delivery_id, delays=(0, *_RETRY_DELAYS_SECONDS))
+        )
+        task.add_done_callback(lambda _task, _id=delivery_id: _DRAINING_DELIVERY_IDS.discard(_id))
+        background_tasks = getattr(gateway, "_background_tasks", None)
+        if isinstance(background_tasks, set):
+            background_tasks.add(task)
+            task.add_done_callback(background_tasks.discard)
+
+
+async def _retry_delivery_from_outbox(self, adapter, source, delivery_id: str, delays=None) -> None:
+    for delay in (delays or _RETRY_DELAYS_SECONDS):
+        await asyncio.sleep(delay)
+        record = _read_delivery_record(delivery_id)
+        if not record or record.get("state") == "delivered":
+            return
+        content = record.get("content") or ""
+        if not content:
+            return
+        metadata = record.get("metadata")
+        send_with_retry = getattr(adapter, "_send_with_retry", None)
+        if callable(send_with_retry):
+            result = await send_with_retry(
+                chat_id=record.get("chat_id") or getattr(source, "chat_id", None),
+                content=content,
+                metadata=metadata,
+            )
+        else:
+            result = await adapter.send(
+                chat_id=record.get("chat_id") or getattr(source, "chat_id", None),
+                content=content,
+                metadata=metadata,
+            )
+        if bool(getattr(result, "success", False)):
+            _upsert_delivery_record(
+                delivery_id=delivery_id,
+                source=source,
+                content=content,
+                metadata=metadata,
+                parent_session_id=record.get("parent_session_id"),
+                task_id=record.get("task_id"),
+                child_session_id=record.get("child_session_id"),
+                state="delivered",
+                message_id=getattr(result, "message_id", None),
+                retryable=False,
+            )
+            logger.info("side-quest: recovered side result delivery id=%s", delivery_id)
+            return
+        error_detail = getattr(result, "error", None) or "unknown send failure"
+        retryable = _is_retryable_send_failure(adapter, result, error_detail)
+        _upsert_delivery_record(
+            delivery_id=delivery_id,
+            source=source,
+            content=content,
+            metadata=metadata,
+            parent_session_id=record.get("parent_session_id"),
+            task_id=record.get("task_id"),
+            child_session_id=record.get("child_session_id"),
+            state="pending" if retryable else "failed",
+            error=error_detail,
+            retryable=retryable,
+        )
+        if not retryable:
+            return
+    logger.error("side-quest: exhausted deferred delivery retries id=%s", delivery_id)
+
+
 async def _deliver_spawn_result(
     self,
     adapter,
@@ -254,8 +479,23 @@ async def _deliver_spawn_result(
     *,
     metadata: dict | None = None,
     parent_session_id: str | None = None,
+    task_id: str | None = None,
+    child_session_id: str | None = None,
+    delivery_id: str | None = None,
 ):
+    delivery_id = delivery_id or f"{task_id or 'side'}_{os.urandom(3).hex()}"
     self._persist_spawn_result_to_parent(parent_session_id, content)
+    _upsert_delivery_record(
+        delivery_id=delivery_id,
+        source=source,
+        content=content,
+        metadata=metadata,
+        parent_session_id=parent_session_id,
+        task_id=task_id,
+        child_session_id=child_session_id,
+        state="pending",
+        retryable=True,
+    )
     send_with_retry = getattr(adapter, "_send_with_retry", None)
     if callable(send_with_retry):
         result = await send_with_retry(
@@ -270,18 +510,49 @@ async def _deliver_spawn_result(
             metadata=metadata,
         )
 
-    if not getattr(result, "success", True):
-        error_detail = getattr(result, "error", None) or "unknown send failure"
-        logger.error(
-            "side-quest: failed to deliver result chat=%s parent=%s: %s",
-            source.chat_id,
-            parent_session_id,
-            error_detail,
+    if bool(getattr(result, "success", False)):
+        _upsert_delivery_record(
+            delivery_id=delivery_id,
+            source=source,
+            content=content,
+            metadata=metadata,
+            parent_session_id=parent_session_id,
+            task_id=task_id,
+            child_session_id=child_session_id,
+            state="delivered",
+            message_id=getattr(result, "message_id", None),
+            retryable=False,
         )
-        self._persist_spawn_result_to_parent(
-            parent_session_id,
-            f"Side result delivery to chat failed after retry: {error_detail}",
-        )
+        return result
+
+    error_detail = getattr(result, "error", None) or "unknown send failure"
+    retryable = _is_retryable_send_failure(adapter, result, error_detail)
+    logger.error(
+        "side-quest: failed to deliver result chat=%s parent=%s id=%s retryable=%s: %s",
+        source.chat_id,
+        parent_session_id,
+        delivery_id,
+        retryable,
+        error_detail,
+    )
+    outbox_path = _upsert_delivery_record(
+        delivery_id=delivery_id,
+        source=source,
+        content=content,
+        metadata=metadata,
+        parent_session_id=parent_session_id,
+        task_id=task_id,
+        child_session_id=child_session_id,
+        state="pending" if retryable else "failed",
+        error=error_detail,
+        retryable=retryable,
+    )
+    self._persist_spawn_result_to_parent(
+        parent_session_id,
+        f"Side result delivery to chat failed after retry: {error_detail}\nOutbox: {outbox_path}",
+    )
+    if retryable:
+        _schedule_delivery_retry(self, adapter, source, delivery_id)
     return result
 
 
@@ -318,6 +589,9 @@ async def _run_spawn_task(
                 f"Side task {task_id} failed: no provider credentials configured.",
                 metadata=thread_metadata,
                 parent_session_id=parent_session_id,
+                task_id=task_id,
+                child_session_id=child_session_id,
+                delivery_id=f"{task_id}_credentials_failure",
             )
             return
 
@@ -396,6 +670,9 @@ async def _run_spawn_task(
                 header + (text_content or "(See attached media)"),
                 metadata=thread_metadata,
                 parent_session_id=parent_session_id,
+                task_id=task_id,
+                child_session_id=child_session_id,
+                delivery_id=f"{task_id}_final",
             )
             for image_url, alt_text in images or []:
                 try:
@@ -424,6 +701,9 @@ async def _run_spawn_task(
                 header + "(No response generated)",
                 metadata=thread_metadata,
                 parent_session_id=parent_session_id,
+                task_id=task_id,
+                child_session_id=child_session_id,
+                delivery_id=f"{task_id}_final",
             )
     except Exception as exc:
         logger.exception("side-quest: task %s failed", task_id)
@@ -434,6 +714,9 @@ async def _run_spawn_task(
                 f"Side task {task_id} failed: {exc}",
                 metadata=thread_metadata,
                 parent_session_id=parent_session_id,
+                task_id=task_id,
+                child_session_id=child_session_id,
+                delivery_id=f"{task_id}_exception",
             )
         except Exception:
             pass

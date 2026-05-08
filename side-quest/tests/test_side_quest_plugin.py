@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -202,3 +203,102 @@ async def test_busy_handler_intercepts_spawn_even_when_agent_running(session_db)
     runner._handle_spawn_command.assert_called_once()
     adapter._send_with_retry.assert_called_once()
     assert adapter._send_with_retry.call_args.kwargs["content"] == "side handled"
+
+
+@pytest.mark.asyncio
+async def test_delivery_success_marks_outbox_delivered(session_db):
+    plugin = load_plugin_module()
+    runner, parent_id, _history = make_runner(session_db)
+    event = make_event("/side Continue")
+
+    async def send_with_retry(**_kwargs):
+        return SimpleNamespace(success=True, message_id="msg-123")
+
+    adapter = SimpleNamespace(_send_with_retry=send_with_retry)
+
+    await plugin._deliver_spawn_result(
+        runner,
+        adapter,
+        event.source,
+        "Side task complete\nresult body",
+        parent_session_id=parent_id,
+        task_id="side_test",
+        child_session_id="child_test",
+        delivery_id="side_test_final",
+    )
+
+    outbox_path = Path(os.environ["HERMES_HOME"]) / "side-quest-outbox" / "side_test_final.json"
+    record = json.loads(outbox_path.read_text())
+    assert record["state"] == "delivered"
+    assert record["message_id"] == "msg-123"
+    assert record["task_id"] == "side_test"
+    assert record["child_session_id"] == "child_test"
+
+
+@pytest.mark.asyncio
+async def test_delivery_failure_persists_outbox_and_schedules_retry(session_db):
+    plugin = load_plugin_module()
+    runner, parent_id, _history = make_runner(session_db)
+    event = make_event("/side Continue")
+
+    async def send_with_retry(**_kwargs):
+        return SimpleNamespace(success=False, error="httpx.ConnectError: ", retryable=True)
+
+    adapter = SimpleNamespace(_send_with_retry=send_with_retry)
+
+    def capture_retry_task(coro):
+        coro.close()
+        return MagicMock()
+
+    with patch("asyncio.create_task", side_effect=capture_retry_task) as create_task:
+        await plugin._deliver_spawn_result(
+            runner,
+            adapter,
+            event.source,
+            "Side task complete\nresult body",
+            parent_session_id=parent_id,
+            task_id="side_test",
+            child_session_id="child_test",
+            delivery_id="side_test_final",
+        )
+
+    outbox_path = Path(os.environ["HERMES_HOME"]) / "side-quest-outbox" / "side_test_final.json"
+    record = json.loads(outbox_path.read_text())
+    assert record["state"] == "pending"
+    assert record["retryable"] is True
+    assert record["last_error"] == "httpx.ConnectError: "
+    assert record["attempts"] == 1
+    assert record["content"] == "Side task complete\nresult body"
+    create_task.assert_called_once()
+
+    messages = session_db.get_messages_as_conversation(parent_id)
+    assert any("Side task complete" in msg["content"] for msg in messages)
+    assert any("Side result delivery to chat failed" in msg["content"] for msg in messages)
+    assert any(str(outbox_path) in msg["content"] for msg in messages)
+
+
+def test_any_gateway_event_schedules_pending_outbox_drain(session_db):
+    plugin = load_plugin_module()
+    runner, parent_id, _history = make_runner(session_db)
+    event = make_event("hello")
+    runner.adapters[Platform.TELEGRAM] = SimpleNamespace(_send_with_retry=MagicMock())
+    plugin._upsert_delivery_record(
+        delivery_id="side_test_final",
+        source=event.source,
+        content="Side task complete\nresult body",
+        metadata=None,
+        parent_session_id=parent_id,
+        task_id="side_test",
+        child_session_id="child_test",
+        state="pending",
+        retryable=True,
+    )
+
+    def capture_retry_task(coro):
+        coro.close()
+        return MagicMock()
+
+    with patch("asyncio.create_task", side_effect=capture_retry_task) as create_task:
+        plugin._remember_gateway_event(event=event, gateway=runner)
+
+    create_task.assert_called_once()
